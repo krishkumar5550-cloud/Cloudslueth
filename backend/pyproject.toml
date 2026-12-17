@@ -14,17 +14,20 @@ dependencies = [
   "psycopg[binary]>=3.2.0,<4.0.0",
   "alembic>=1.14.0,<2.0.0",
   "pydantic-settings>=2.6.0,<3.0.0",
+  "httpx>=0.28.0,<1.0.0",
+  "argon2-cffi>=23.1.0",
+  "python-multipart>=0.0.12,<1.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.3.0,<9.0.0",
-  "httpx>=0.28.0,<1.0.0",
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "simulator/tests"]
 pythonpath = ["."]
+addopts = "--import-mode=importlib"
 filterwarnings = [
     "ignore:Using `httpx` with `starlette.testclient` is deprecated:DeprecationWarning",
 ]

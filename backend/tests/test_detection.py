@@ -11,6 +11,8 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.auth import AuthenticatedPrincipal, get_current_principal
+from app.core.permissions import ALL_PERMISSIONS
 from app.db.base import Base
 from app.db.models import AnomalyEvidence, DetectedIncident, DetectionRun
 from app.db.session import get_db
@@ -160,6 +162,13 @@ def test_mixed_14d_incident_dataset_and_api_endpoints(sqlite_session: Session) -
 
     app = create_app()
     app.dependency_overrides[get_db] = lambda: sqlite_session
+    app.dependency_overrides[get_current_principal] = lambda: AuthenticatedPrincipal(
+        user_id=None,
+        email="test@cloudsleuth.local",
+        full_name="Test",
+        roles=frozenset({"admin"}),
+        permissions=frozenset(ALL_PERMISSIONS.keys()),
+    )
 
     with TestClient(app) as client:
         run_resp = client.post(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -30,12 +31,7 @@ def compute_median(values: list[float]) -> float:
     """Compute exact median of a non-empty list of floats."""
     if not values:
         raise ValueError("Cannot compute median of an empty list")
-    ordered = sorted(values)
-    n = len(ordered)
-    mid = n // 2
-    if n % 2 == 1:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / 2.0
+    return float(statistics.median(values))
 
 
 def compute_mad(values: list[float], median_value: float) -> float:
@@ -125,7 +121,8 @@ def detect_series_anomalies(
     lookback_delta = timedelta(hours=cfg.lookback_hours)
     max_gap_delta = timedelta(minutes=cfg.max_gap_minutes)
 
-    window: deque[tuple[datetime, float]] = deque()
+    window: deque[tuple[datetime, int, float]] = deque()
+    tod_buckets: list[deque[float]] = [deque() for _ in range(24)]
     candidate_streak: list[AnomalyPoint] = []
     confirmed: list[AnomalyPoint] = []
 
@@ -133,25 +130,30 @@ def detect_series_anomalies(
         # Evict points older than [ts - lookback, ts)
         cutoff = ts - lookback_delta
         while window and window[0][0] < cutoff:
-            window.popleft()
+            _, old_hour, _ = window.popleft()
+            tod_buckets[old_hour].popleft()
 
         # Skip missing or non-finite values without poisoning the baseline
         if raw_val is None or not math.isfinite(raw_val):
             continue
 
         val = float(raw_val)
+        hour = ts.hour
 
         # Only evaluate if we have enough strictly historical points
-        # Only evaluate if we have enough strictly historical points
         if len(window) >= cfg.min_baseline_samples:
-            # Stratify by time-of-day (+/- 1 hour) once multi-day history is available
-            # so normal diurnal peaks aren't compared against overnight troughs
-            same_tod = [
-                v
-                for hist_ts, v in window
-                if min((ts.hour - hist_ts.hour) % 24, (hist_ts.hour - ts.hour) % 24) <= 1
-            ]
-            hist_values = same_tod if len(same_tod) >= cfg.min_baseline_samples else [v for _, v in window]
+            # Stratify by time-of-day (+/- 1 hour) in O(1) bucket lookups
+            prev_h = (hour - 1) % 24
+            next_h = (hour + 1) % 24
+            tod_len = len(tod_buckets[prev_h]) + len(tod_buckets[hour]) + len(tod_buckets[next_h])
+            if tod_len >= cfg.min_baseline_samples:
+                hist_values = [
+                    *tod_buckets[prev_h],
+                    *tod_buckets[hour],
+                    *tod_buckets[next_h],
+                ]
+            else:
+                hist_values = [v for _, _, v in window]
             med = compute_median(hist_values)
             mad = compute_mad(hist_values, med)
             z = compute_modified_z_score(val, med, mad, cfg.mad_floor)
@@ -184,7 +186,8 @@ def detect_series_anomalies(
                 candidate_streak = []
 
         # Append current valid point AFTER evaluating it (strictly causal!)
-        window.append((ts, val))
+        window.append((ts, hour, val))
+        tod_buckets[hour].append(val)
 
     if len(candidate_streak) >= cfg.min_consecutive_points:
         confirmed.extend(candidate_streak)

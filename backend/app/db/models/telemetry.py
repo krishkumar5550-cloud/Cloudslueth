@@ -34,6 +34,16 @@ class SimulationRun(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     seed: Mapped[int] = mapped_column(Integer, nullable=False)
     is_control: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    data_source_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="synthetic"
+    )
+    source_dataset_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     interval_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=15)
@@ -58,6 +68,9 @@ class SimulationRun(Base):
         back_populates="simulation_run", cascade="all, delete-orphan"
     )
     deployment_records: Mapped[list["DeploymentRecord"]] = relationship(
+        back_populates="simulation_run", cascade="all, delete-orphan"
+    )
+    imported_datasets: Mapped[list["ImportedDataset"]] = relationship(
         back_populates="simulation_run", cascade="all, delete-orphan"
     )
 
@@ -238,3 +251,46 @@ class DeploymentRecord(Base):
     deployed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     simulation_run: Mapped["SimulationRun"] = relationship(back_populates="deployment_records")
+
+
+class ImportedDataset(Base):
+    """Metadata, processing status, and provenance for imported real public traces."""
+
+    __tablename__ = "imported_datasets"
+    __table_args__ = (
+        Index("ix_imported_datasets_status", "status"),
+        Index("ix_imported_datasets_created_at", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    simulation_run_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("simulation_runs.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    dataset_format: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_provider: Mapped[str] = mapped_column(String(80), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="processing")
+    rows_read: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_imported: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sample_every_n: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    max_rows: Mapped[int] = mapped_column(Integer, nullable=False, default=100000)
+    bucket_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    service_filter: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provenance_notes: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    simulation_run: Mapped["SimulationRun | None"] = relationship(back_populates="imported_datasets")

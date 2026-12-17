@@ -13,8 +13,9 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Inject DATABASE_URL from environment settings so credentials are never hardcoded.
+# Escape '%' as '%%' so Alembic's configparser does not treat URL-encoded characters (e.g. %40) as interpolation markers.
 settings = get_settings()
-config.set_main_option("sqlalchemy.url", settings.database_url)
+config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -174,83 +174,90 @@ class AnomalyDetectionEngine:
     ) -> dict[tuple[str, str], list[tuple[datetime, float | None]]]:
         series_map: dict[tuple[str, str], list[tuple[datetime, float | None]]] = defaultdict(list)
 
-        # 1. Infrastructure metrics (CPU, memory, cache hit rate, queue depth)
+        # 1. Infrastructure metrics (scalar tuple projection, no ORM hydration)
         infra_rows = session.execute(
-            select(InfrastructureMetric)
+            select(
+                InfrastructureMetric.timestamp,
+                InfrastructureMetric.service_name,
+                InfrastructureMetric.resource_type,
+                InfrastructureMetric.cpu_utilization_pct,
+                InfrastructureMetric.memory_utilization_pct,
+                InfrastructureMetric.cache_hit_rate_pct,
+                InfrastructureMetric.queue_depth,
+            )
             .where(InfrastructureMetric.simulation_run_id == simulation_run_id)
             .order_by(InfrastructureMetric.timestamp)
-        ).scalars()
-        for row in infra_rows:
-            series_map[(row.service_name, "cpu_utilization_pct")].append(
-                (row.timestamp, row.cpu_utilization_pct)
-            )
-            series_map[(row.service_name, "memory_utilization_pct")].append(
-                (row.timestamp, row.memory_utilization_pct)
-            )
-            if row.cache_hit_rate_pct is not None:
-                series_map[(row.service_name, "cache_hit_rate_pct")].append(
-                    (row.timestamp, row.cache_hit_rate_pct)
-                )
-            if row.resource_type == "background_job":
-                series_map[(row.service_name, "queue_depth")].append(
-                    (row.timestamp, float(row.queue_depth))
-                )
+        ).all()
+        for ts, svc, rtype, cpu_pct, mem_pct, cache_hit, queue_depth in infra_rows:
+            series_map[(svc, "cpu_utilization_pct")].append((ts, cpu_pct))
+            series_map[(svc, "memory_utilization_pct")].append((ts, mem_pct))
+            if cache_hit is not None:
+                series_map[(svc, "cache_hit_rate_pct")].append((ts, cache_hit))
+            if rtype == "background_job":
+                series_map[(svc, "queue_depth")].append((ts, float(queue_depth)))
 
-        # 2. API request logs (aggregated per service & timestamp)
-        api_buckets: dict[tuple[str, datetime], dict[str, float]] = defaultdict(
-            lambda: {"reqs": 0.0, "weighted_latency": 0.0, "errors": 0.0, "retries": 0.0}
-        )
+        # 2. API request logs (aggregated in SQL per service & timestamp)
         api_rows = session.execute(
-            select(ApiRequestLog)
+            select(
+                ApiRequestLog.service_name,
+                ApiRequestLog.timestamp,
+                func.sum(ApiRequestLog.request_count),
+                func.sum(ApiRequestLog.latency_ms * ApiRequestLog.request_count),
+                func.sum(ApiRequestLog.retry_count),
+                func.sum(
+                    case(
+                        (ApiRequestLog.status_code >= 400, ApiRequestLog.request_count),
+                        else_=0,
+                    )
+                ),
+            )
             .where(ApiRequestLog.simulation_run_id == simulation_run_id)
+            .group_by(ApiRequestLog.service_name, ApiRequestLog.timestamp)
             .order_by(ApiRequestLog.timestamp)
-        ).scalars()
-        for row in api_rows:
-            b = api_buckets[(row.service_name, row.timestamp)]
-            b["reqs"] += row.request_count
-            b["weighted_latency"] += row.latency_ms * row.request_count
-            b["retries"] += row.retry_count
-            if row.status_code >= 400:
-                b["errors"] += row.request_count
+        ).all()
+        for svc, ts, req_sum, weighted_lat_sum, retry_sum, err_sum in api_rows:
+            total_reqs = float(req_sum or 0.0)
+            reqs = max(1.0, total_reqs)
+            series_map[(svc, "api_request_volume")].append((ts, total_reqs))
+            series_map[(svc, "api_latency_ms")].append(
+                (ts, float(weighted_lat_sum or 0.0) / reqs)
+            )
+            series_map[(svc, "api_error_rate")].append((ts, float(err_sum or 0.0) / reqs))
+            series_map[(svc, "api_retry_rate")].append((ts, float(retry_sum or 0.0) / reqs))
 
-        for (svc, ts), b in sorted(api_buckets.items(), key=lambda x: x[0][1]):
-            reqs = max(1.0, b["reqs"])
-            series_map[(svc, "api_request_volume")].append((ts, b["reqs"]))
-            series_map[(svc, "api_latency_ms")].append((ts, b["weighted_latency"] / reqs))
-            series_map[(svc, "api_error_rate")].append((ts, b["errors"] / reqs))
-            series_map[(svc, "api_retry_rate")].append((ts, b["retries"] / reqs))
-
-        # 3. Database query activity (attributed to caller_service)
-        db_buckets: dict[tuple[str, datetime], dict[str, float]] = defaultdict(
-            lambda: {"execs": 0.0, "duration": 0.0}
-        )
+        # 3. Database query activity (aggregated in SQL per caller_service & timestamp)
         db_rows = session.execute(
-            select(DatabaseQueryActivity)
+            select(
+                DatabaseQueryActivity.caller_service,
+                DatabaseQueryActivity.timestamp,
+                func.sum(DatabaseQueryActivity.execution_count),
+                func.sum(DatabaseQueryActivity.total_duration_ms),
+            )
             .where(DatabaseQueryActivity.simulation_run_id == simulation_run_id)
+            .group_by(DatabaseQueryActivity.caller_service, DatabaseQueryActivity.timestamp)
             .order_by(DatabaseQueryActivity.timestamp)
-        ).scalars()
-        for row in db_rows:
-            b = db_buckets[(row.caller_service, row.timestamp)]
-            b["execs"] += row.execution_count
-            b["duration"] += row.total_duration_ms
+        ).all()
+        for svc, ts, exec_sum, dur_sum in db_rows:
+            total_execs = float(exec_sum or 0.0)
+            execs = max(1.0, total_execs)
+            series_map[(svc, "db_query_executions")].append((ts, total_execs))
+            series_map[(svc, "db_query_duration_ms")].append(
+                (ts, float(dur_sum or 0.0) / execs)
+            )
 
-        for (svc, ts), b in sorted(db_buckets.items(), key=lambda x: x[0][1]):
-            execs = max(1.0, b["execs"])
-            series_map[(svc, "db_query_executions")].append((ts, b["execs"]))
-            series_map[(svc, "db_query_duration_ms")].append((ts, b["duration"] / execs))
-
-        # 4. Cloud cost records (hourly total per service)
-        cost_buckets: dict[tuple[str, datetime], float] = defaultdict(float)
+        # 4. Cloud cost records (aggregated in SQL per service & timestamp)
         cost_rows = session.execute(
-            select(CloudCostRecord)
+            select(
+                CloudCostRecord.service_name,
+                CloudCostRecord.timestamp,
+                func.sum(CloudCostRecord.cost_usd),
+            )
             .where(CloudCostRecord.simulation_run_id == simulation_run_id)
+            .group_by(CloudCostRecord.service_name, CloudCostRecord.timestamp)
             .order_by(CloudCostRecord.timestamp)
-        ).scalars()
-        for row in cost_rows:
-            cost_buckets[(row.service_name, row.timestamp)] += float(row.cost_usd)
-
-        for (svc, ts), total_cost in sorted(cost_buckets.items(), key=lambda x: x[0][1]):
-            series_map[(svc, "hourly_cost_usd")].append((ts, total_cost))
+        ).all()
+        for svc, ts, total_cost in cost_rows:
+            series_map[(svc, "hourly_cost_usd")].append((ts, float(total_cost or 0.0)))
 
         return series_map
 
